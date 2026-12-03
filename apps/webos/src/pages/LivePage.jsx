@@ -58,12 +58,14 @@ export function LivePage({ onBack, library, onLibraryChanged, registerBackHandle
   const remote = Boolean(getServerUrl());
   const [sources, setSources] = useState([]);
   const [source, setSource] = useState('');
+  const [sourcesStatus, setSourcesStatus] = useState({ loading: remote, error: '' });
+  const [sourcesReloadAttempt, setSourcesReloadAttempt] = useState(0);
   const [channelListState, setChannelListState] = useState({ source: '', items: [] });
   const [channelReloadAttempt, setChannelReloadAttempt] = useState(0);
   const channels = channelListState.source === source ? channelListState.items : [];
   const [channel, setChannel] = useState(null);
   const [playing, setPlaying] = useState(false);
-  const [status, setStatus] = useState({ loading: remote, error: '' });
+  const [status, setStatus] = useState({ loading: false, error: '' });
   const [liveError, setLiveError] = useState('');
   const [query, setQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('全部');
@@ -89,10 +91,13 @@ export function LivePage({ onBack, library, onLibraryChanged, registerBackHandle
   const remoteActionsRef = useRef(null);
   const backActionRef = useRef(null);
   const sourcesRef = useRef(sources);
+  const sourceRef = useRef(source);
   const onLibraryChangedRef = useRef(onLibraryChanged);
 
   sourcesRef.current = sources;
+  sourceRef.current = source;
   onLibraryChangedRef.current = onLibraryChanged;
+  const pageLoading = status.loading || (!source && sourcesStatus.loading);
 
   const persistSelectedChannel = (item, targetSource = source) => {
     if (!item || !targetSource) return;
@@ -133,34 +138,34 @@ export function LivePage({ onBack, library, onLibraryChanged, registerBackHandle
   useEffect(() => () => window.clearTimeout(channelOsdTimerRef.current), []);
 
   useEffect(() => {
-    if (!remote) return undefined;
+    if (!remote) {
+      setSourcesStatus({ loading: false, error: '' });
+      return undefined;
+    }
     let cancelled = false;
-    setStatus({ loading: true, error: '' });
+    setSourcesStatus({ loading: true, error: '' });
     loadLiveSources()
       .then((items) => {
         if (cancelled) return;
-        setSources(items);
-        if (userSelectedSourceRef.current || pendingChannelRef.current?.explicit) {
+        const nextSources = Array.isArray(items) ? items : [];
+        setSources(nextSources);
+        setSourcesStatus({ loading: false, error: '' });
+        if (userSelectedSourceRef.current || sourceRef.current || pendingChannelRef.current?.explicit) {
           return;
         }
         let last = null;
         try { last = JSON.parse(localStorage.getItem(LIVE_LAST_KEY) || 'null'); } catch { last = null; }
-        const defaultSource = last?.source && items.some((item) => item.key === last.source)
+        const defaultSource = last?.source && nextSources.some((item) => item.key === last.source)
           ? last.source
-          : items[0]?.key || '';
+          : nextSources[0]?.key || '';
         setSource((current) => (current || userSelectedSourceRef.current ? current : defaultSource));
       })
       .catch((error) => {
-        if (cancelled || userSelectedSourceRef.current || channelsLoadingRef.current) return;
-        setStatus({ loading: false, error: error instanceof Error ? error.message : '获取直播源失败' });
-      })
-      .finally(() => {
-        if (!cancelled && !channelsLoadingRef.current) {
-          setStatus((value) => ({ ...value, loading: false }));
-        }
+        if (cancelled) return;
+        setSourcesStatus({ loading: false, error: error instanceof Error ? error.message : '获取直播源失败' });
       });
     return () => { cancelled = true; };
-  }, [remote]);
+  }, [remote, sourcesReloadAttempt]);
 
   useEffect(() => {
     if (!remote || !source) return undefined;
@@ -219,11 +224,11 @@ export function LivePage({ onBack, library, onLibraryChanged, registerBackHandle
   }, [remote, source, channelReloadAttempt]);
 
   useEffect(() => {
-    const finishedLoading = wasLoadingRef.current && !status.loading;
+    const finishedLoading = wasLoadingRef.current && !pageLoading;
     const channelsJustArrived = !hadChannelsRef.current && channels.length > 0;
-    wasLoadingRef.current = status.loading;
+    wasLoadingRef.current = pageLoading;
     hadChannelsRef.current = channels.length > 0;
-    if (status.loading || isFullscreen || liveSourceOpen) return undefined;
+    if (pageLoading || isFullscreen || liveSourceOpen) return undefined;
     const frame = window.requestAnimationFrame(() => {
       const active = document.activeElement;
       if ((finishedLoading || channelsJustArrived) && channels.length > 0 && active instanceof HTMLElement && active.closest('.topbar, .live-stage-controls')) {
@@ -232,7 +237,7 @@ export function LivePage({ onBack, library, onLibraryChanged, registerBackHandle
       ensurePageFocus('live');
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [status.loading, channels.length, isFullscreen, liveSourceOpen]);
+  }, [pageLoading, channels.length, isFullscreen, liveSourceOpen]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -249,7 +254,12 @@ export function LivePage({ onBack, library, onLibraryChanged, registerBackHandle
     prevLiveSourceOpenRef.current = liveSourceOpen;
     if (liveSourceOpen) {
       const frame = window.requestAnimationFrame(() => {
-        const target = findFirstByPriority(['.modal-scrim .source-option.is-selected', '.modal-scrim .source-option', '.modal-scrim .modal-close']);
+        const target = findFirstByPriority([
+          '.modal-scrim .source-option.is-selected',
+          '.modal-scrim .source-option',
+          '.modal-scrim .source-retest-button',
+          '.modal-scrim .modal-close',
+        ]);
         if (target) {
           focusWithoutScroll(target);
           target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
@@ -270,6 +280,27 @@ export function LivePage({ onBack, library, onLibraryChanged, registerBackHandle
     }
     return undefined;
   }, [liveSourceOpen]);
+
+  useEffect(() => {
+    if (!liveSourceOpen || sourcesStatus.loading) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active.closest('.modal-scrim') && !active.disabled) {
+        return;
+      }
+      const target = findFirstByPriority([
+        '.modal-scrim .source-option.is-selected',
+        '.modal-scrim .source-option',
+        '.modal-scrim .source-retest-button',
+        '.modal-scrim .modal-close',
+      ]);
+      if (target) {
+        focusWithoutScroll(target);
+        target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [liveSourceOpen, sourcesStatus.loading, sourcesStatus.error, sources.length]);
 
   useEffect(() => {
     const wasFullscreen = prevFullscreenRef.current;
@@ -670,15 +701,30 @@ export function LivePage({ onBack, library, onLibraryChanged, registerBackHandle
               type="button"
               className="live-source-trigger tv-focusable"
               onClick={() => setLiveSourceOpen(true)}
-              disabled={status.loading && !sources.length}
+              disabled={sourcesStatus.loading && !sources.length}
             >
-              <span>直播源：{selectedSource?.name || selectedSource?.key || '选择直播源'}</span>
+              <span>直播源：{selectedSource?.name || selectedSource?.key || source || '选择直播源'}</span>
               <Icon name="ChevronDown" size={18} />
             </button>
           )}
         </div>
       </div>
-      {status.error && <div className="inline-error"><Icon name="Info" size={19} />{status.error}</div>}
+      {(status.error || (!source && sourcesStatus.error)) && (
+        <div className="inline-error">
+          <Icon name="Info" size={19} />
+          {status.error || sourcesStatus.error}
+          {!status.error && !source && sourcesStatus.error && (
+            <button
+              type="button"
+              className="text-action tv-focusable"
+              onClick={() => setSourcesReloadAttempt((n) => n + 1)}
+              disabled={sourcesStatus.loading}
+            >
+              重试加载直播源
+            </button>
+          )}
+        </div>
+      )}
       {liveError && (
         <div className="inline-error">
           <Icon name="Info" size={19} />
@@ -724,7 +770,7 @@ export function LivePage({ onBack, library, onLibraryChanged, registerBackHandle
           ) : (
             <div className="live-stage-art">
               <Radio size={46} />
-              <strong>{status.loading ? '正在加载频道…' : channel?.title || '请选择频道'}</strong>
+              <strong>{pageLoading ? '正在加载频道…' : channel?.title || '请选择频道'}</strong>
               <span>{channel?.subtitle || '确认频道后开始播放'}</span>
               <small>{remote ? '方向键浏览频道，确认键切换' : '请先在“我的”中配置服务器'}</small>
             </div>
@@ -859,6 +905,23 @@ export function LivePage({ onBack, library, onLibraryChanged, registerBackHandle
             <span className="eyebrow">直播源</span>
             <h2>选择直播源</h2>
             <p className="source-modal-note">切换直播源后将重新加载频道列表。</p>
+            {sourcesStatus.loading && sources.length === 0 && (
+              <p className="source-modal-note" aria-live="polite">正在加载直播源列表…</p>
+            )}
+            {(sourcesStatus.error || (sources.length === 0 && !sourcesStatus.loading)) && (
+              <div className="inline-error" role="alert">
+                <Icon name="Info" size={19} />
+                <span>{sourcesStatus.error || '暂未获取到可用直播源'}</span>
+                <button
+                  type="button"
+                  className="source-retest-button tv-focusable"
+                  onClick={() => setSourcesReloadAttempt((n) => n + 1)}
+                  disabled={sourcesStatus.loading}
+                >
+                  {sourcesStatus.loading ? '正在重试…' : '重试加载直播源'}
+                </button>
+              </div>
+            )}
             {sources.map((item) => {
               const isSelected = item.key === source;
               return (

@@ -1,6 +1,7 @@
 const SERVER_KEY = 'moontvplus.webos.server';
 const TOKEN_KEY = 'moontvplus.webos.token';
 const LOGOUT_TIMEOUT_MS = 4000;
+export const REFRESH_TIMEOUT_MS = 10000;
 const SEARCH_CACHE_TTL_MS = 60000;
 const SEARCH_CACHE_MAX = 24;
 const TVBOX_BRIDGE_CACHE_TTL_MS = 15000;
@@ -9,6 +10,7 @@ const TVBOX_BRIDGE_PROBE_BATCH_SIZE = 50;
 
 const refreshRequests = new Map();
 const authTokenListeners = new Set();
+const authStateListeners = new Set();
 let authSessionEpoch = 0;
 let authSessionReason = 'init';
 let loginGeneration = 0;
@@ -36,11 +38,27 @@ function clearTVBoxBridgePlaybackCache() {
 }
 
 function notifyAuthTokenListeners(token, meta = {}) {
-  authTokenListeners.forEach((listener) => {
+  const state = {
+    server: getServerUrl(),
+    token,
+    sessionId: getAuthSessionId(),
+    sessionChanged: Boolean(meta?.sessionChanged),
+    reason: String(meta?.reason || 'init'),
+  };
+  Array.from(authTokenListeners).forEach((listener) => {
+    if (!authTokenListeners.has(listener)) return;
     try {
       listener(token, meta);
     } catch {
       // Listener errors should not break token persistence.
+    }
+  });
+  Array.from(authStateListeners).forEach((listener) => {
+    if (!authStateListeners.has(listener)) return;
+    try {
+      listener({ ...state });
+    } catch {
+      // Listener errors should not break auth state persistence.
     }
   });
 }
@@ -50,6 +68,14 @@ export function subscribeAuthToken(listener) {
   authTokenListeners.add(listener);
   return () => {
     authTokenListeners.delete(listener);
+  };
+}
+
+export function subscribeAuthState(listener) {
+  if (typeof listener !== 'function') return () => {};
+  authStateListeners.add(listener);
+  return () => {
+    authStateListeners.delete(listener);
   };
 }
 
@@ -368,16 +394,72 @@ async function refreshToken(expectedContext = {}) {
 
   const requestToken = currentToken;
   const isSameSession = () => getServerUrl() === server && getAuthSessionId() === sessionId;
+  const timeoutMs = Number(expectedContext?.timeoutMs) > 0
+    ? Number(expectedContext.timeoutMs)
+    : REFRESH_TIMEOUT_MS;
 
+  let settled = false;
   const promise = (async () => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+    let timeoutId = null;
+    let rejectTimeout = null;
+    const timeoutPromise = new Promise((_resolve, reject) => {
+      rejectTimeout = reject;
+    });
+    timeoutPromise.catch(() => {});
+
+    if (timeoutMs > 0) {
+      timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller?.abort();
+        rejectTimeout?.(createAbortError('刷新登录状态超时'));
+      }, timeoutMs);
+    }
+
     try {
       const headers = new Headers({ Authorization: `Bearer ${requestToken}` });
-      const response = await fetch(requestUrl(server, '/api/auth/refresh'), {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-      });
-      const data = await response.json().catch(() => ({}));
+      const response = await Promise.race([
+        fetch(requestUrl(server, '/api/auth/refresh'), {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+          ...(controller ? { signal: controller.signal } : {}),
+        }),
+        timeoutPromise,
+      ]);
+
+      let data = {};
+      if (typeof response?.json === 'function') {
+        try {
+          data = await Promise.race([response.json(), timeoutPromise]);
+        } catch (jsonError) {
+          if (
+            timedOut
+            || controller?.signal?.aborted
+            || jsonError?.name === 'AbortError'
+          ) {
+            throw jsonError;
+          }
+          if (response.ok && jsonError instanceof TypeError) {
+            throw jsonError;
+          }
+          data = {};
+        } finally {
+          if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+            timeoutId = null;
+          }
+        }
+      } else if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+
+      if (timedOut || controller?.signal?.aborted) {
+        return false;
+      }
+
       const nextToken = typeof data?.token === 'string' ? data.token.trim() : '';
       if (!response.ok || !nextToken) {
         if (isSameSession() && getToken() === requestToken) {
@@ -391,18 +473,22 @@ async function refreshToken(expectedContext = {}) {
       setToken(nextToken, { preserveSession: true, reason: 'refresh' });
       return true;
     } catch {
-      if (isSameSession() && getToken() === requestToken) {
-        setToken('', { reason: 'refresh-failed' });
-      }
       return false;
     } finally {
+      settled = true;
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
       if (refreshRequests.get(refreshKey) === promise) {
         refreshRequests.delete(refreshKey);
       }
     }
   })();
 
-  refreshRequests.set(refreshKey, promise);
+  if (!settled) {
+    refreshRequests.set(refreshKey, promise);
+  }
   return promise;
 }
 
@@ -413,12 +499,7 @@ export async function logout() {
   activeLoginEndpoint = '';
   // Snapshot server/token and clear local credentials immediately before any
   // network await so a subsequent login to another server/account is never wiped.
-  if (token) {
-    setToken('', { reason: 'logout' });
-  } else {
-    authSessionEpoch += 1;
-    authSessionReason = 'logout';
-  }
+  setToken('', { forceNewSession: true, reason: 'logout' });
   if (!server) return;
 
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -449,13 +530,14 @@ export async function apiFetch(path, options = {}) {
   if (!startedServer) throw new Error('尚未配置服务器');
   const startedSessionId = getAuthSessionId();
   const startedToken = getToken();
-  const headers = new Headers(options.headers || {});
+  const { refreshTimeoutMs, ...fetchOptions } = options || {};
+  const headers = new Headers(fetchOptions.headers || {});
   if (startedToken) headers.set('Authorization', `Bearer ${startedToken}`);
   let response;
   try {
-    response = await fetch(requestUrl(startedServer, path), { ...options, headers });
+    response = await fetch(requestUrl(startedServer, path), { ...fetchOptions, headers });
   } catch (error) {
-    if (options?.signal?.aborted && error?.name === 'AbortError') {
+    if (fetchOptions?.signal?.aborted && error?.name === 'AbortError') {
       throw error;
     }
     throw normalizeNetworkError(error);
@@ -463,7 +545,7 @@ export async function apiFetch(path, options = {}) {
   if (response.status === 401) {
     const canRefresh = !/\/api\/(?:login|auth\/refresh|logout)(?:\?|$)/i.test(path);
     const isSameSession = () => getServerUrl() === startedServer && getAuthSessionId() === startedSessionId;
-    if (options?.signal?.aborted) {
+    if (fetchOptions?.signal?.aborted) {
       throw createAbortError();
     }
     if (!canRefresh || !isSameSession()) {
@@ -474,31 +556,34 @@ export async function apiFetch(path, options = {}) {
     const hasNewerToken = Boolean(currentToken && currentToken !== startedToken);
     let attemptedToken = startedToken;
     let shouldRetry = hasNewerToken;
+    let didRetry = false;
     if (!shouldRetry && startedToken) {
       shouldRetry = await awaitWithAbortSignal(
         refreshToken({
           server: startedServer,
           sessionId: startedSessionId,
           token: startedToken,
+          ...(Number(refreshTimeoutMs) > 0 ? { timeoutMs: Number(refreshTimeoutMs) } : {}),
         }),
-        options?.signal,
+        fetchOptions?.signal,
       );
     }
 
-    if (options?.signal?.aborted) {
+    if (fetchOptions?.signal?.aborted) {
       throw createAbortError();
     }
 
     if (shouldRetry && isSameSession()) {
       const refreshedToken = getToken();
       if (refreshedToken) {
-        const retryHeaders = new Headers(options.headers || {});
+        const retryHeaders = new Headers(fetchOptions.headers || {});
         attemptedToken = refreshedToken;
+        didRetry = true;
         retryHeaders.set('Authorization', `Bearer ${refreshedToken}`);
         try {
-          response = await fetch(requestUrl(startedServer, path), { ...options, headers: retryHeaders });
+          response = await fetch(requestUrl(startedServer, path), { ...fetchOptions, headers: retryHeaders });
         } catch (error) {
-          if (options?.signal?.aborted && error?.name === 'AbortError') {
+          if (fetchOptions?.signal?.aborted && error?.name === 'AbortError') {
             throw error;
           }
           throw normalizeNetworkError(error);
@@ -507,7 +592,7 @@ export async function apiFetch(path, options = {}) {
     }
 
     if (response.status === 401) {
-      if (isSameSession() && attemptedToken && getToken() === attemptedToken) {
+      if (didRetry && isSameSession() && attemptedToken && getToken() === attemptedToken) {
         setToken('', { reason: 'unauthorized' });
       }
       throw await responseError(response);
@@ -1038,11 +1123,20 @@ export async function searchRemoteVideos(query, { force = false } = {}) {
     // 并按服务端配置的 source weight 排序，详情页可直接沿用这个顺序做默认线路。
     try {
       const response = await apiFetch(`/api/search?q=${encodeURIComponent(keyword)}`);
+      if (!isSameSession()) {
+        return [];
+      }
       const payload = await response.json();
+      if (!isSameSession()) {
+        return [];
+      }
       const results = Array.isArray(payload.results) ? payload.results : [];
       if (results.length > 0) {
+        if (!isSameSession()) {
+          return [];
+        }
         const mapped = mergeRemoteResults(results.map((item) => mapSearchResult(item)));
-        if (isSameSession() && searchKeywordSeq.get(keyword) === reqSeq) {
+        if (searchKeywordSeq.get(keyword) === reqSeq) {
           setCachedSearchResults(keyword, mapped, generation);
         }
         return mapped;

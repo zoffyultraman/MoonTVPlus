@@ -53,6 +53,7 @@ export function MyPage({ onNavigate, onOpen, onPlay, onAuthChanged, library, res
 
   const submitLogin = async () => {
     const reqId = ++loginRequestIdRef.current;
+    setLogoutState('idle');
     setAuth({ status: 'loading', message: '' });
     try {
       await login({ server, username, password });
@@ -65,7 +66,15 @@ export function MyPage({ onNavigate, onOpen, onPlay, onAuthChanged, library, res
       setAuth({ status: 'success', message: '已登录，可访问订阅源和直播' });
       onAuthChanged?.();
     } catch (error) {
-      if (reqId !== loginRequestIdRef.current || error?.code === 'LOGIN_STALE') return;
+      if (reqId !== loginRequestIdRef.current) return;
+      if (error?.code === 'LOGIN_STALE') {
+        const hasCurrentToken = Boolean(getToken());
+        setAuth({
+          status: hasCurrentToken ? 'success' : 'idle',
+          message: hasCurrentToken ? '已登录' : '',
+        });
+        return;
+      }
       setAuth({ status: 'error', message: error instanceof Error ? error.message : '登录失败' });
     }
   };

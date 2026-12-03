@@ -11,6 +11,7 @@ import {
   loadUserLibrary,
   setupBackButton,
   setupSpatialNavigation,
+  subscribeAuthState,
 } from './lib';
 import { scrollWindowToTop } from './lib/platform';
 import { TopNav, buildItemFocusSelector } from './components/Common';
@@ -39,21 +40,26 @@ export function App() {
   const [homePreview, setHomePreview] = useState(null);
   const [selected, setSelected] = useState(null);
   const [recommendations, setRecommendations] = useState({ movies: [], series: [], anime: [], variety: [], shortDrama: [], upcoming: [] });
-  const [homeState, setHomeState] = useState({ loading: Boolean(getServerUrl()), error: '' });
-  const [library, setLibrary] = useState(() => createLibraryState(`${getServerUrl()}|${getAuthSessionId()}`));
-  const [server, setServer] = useState(getServerUrl());
+  const [authState, setAuthState] = useState(() => ({
+    server: getServerUrl(),
+    sessionId: getAuthSessionId(),
+  }));
   const [authVersion, setAuthVersion] = useState(0);
+  const server = authState.server;
+  const authSessionId = authState.sessionId;
+  const librarySessionKey = `${server}|${authSessionId}`;
+  const sessionKey = `${server}|${authVersion}|${authSessionId}`;
+  const [homeState, setHomeState] = useState({ loading: Boolean(server), error: '' });
+  const [library, setLibrary] = useState(() => createLibraryState(librarySessionKey));
   const [player, setPlayer] = useState(null);
   const [history, setHistory] = useState(['home']);
-  const liveServer = getServerUrl();
-  const liveAuthSessionId = getAuthSessionId();
-  const librarySessionKey = `${liveServer}|${liveAuthSessionId}`;
-  const sessionKey = `${server}|${authVersion}|${liveAuthSessionId}`;
   const [searchCache, setSearchCache] = useState(() => ({ sessionKey, query: '', submitted: '', results: [] }));
   const pageBackHandlerRef = useRef(null);
   const lastFocusedItemIdRef = useRef({});
   const homeLoadedRef = useRef({ server: '', hasItems: false });
   const libraryRequestIdRef = useRef(0);
+  const authStateRef = useRef(authState);
+  authStateRef.current = authState;
   const remote = Boolean(server);
 
   const registerBackHandler = useCallback((handler) => {
@@ -63,30 +69,53 @@ export function App() {
     };
   }, []);
 
-  const handleAuthChanged = useCallback(() => {
-    const nextServer = getServerUrl();
-    const nextLibrarySessionKey = `${nextServer}|${getAuthSessionId()}`;
-    setServer(nextServer);
+  const syncAuthSession = useCallback((nextServer, nextSessionId, sessionChanged = true) => {
+    if (sessionChanged === false) return;
+    const normalizedServer = String(nextServer ?? '');
+    const normalizedSessionId = String(nextSessionId ?? '');
+    const current = authStateRef.current;
+    if (current.server === normalizedServer && current.sessionId === normalizedSessionId) {
+      return;
+    }
+    const nextAuthState = { server: normalizedServer, sessionId: normalizedSessionId };
+    const nextLibrarySessionKey = `${normalizedServer}|${normalizedSessionId}`;
+    authStateRef.current = nextAuthState;
+    libraryRequestIdRef.current += 1;
+    setAuthState(nextAuthState);
     setAuthVersion((value) => value + 1);
-    setLibrary((current) => (
-      current.sessionKey === nextLibrarySessionKey
-        ? current
+    setLibrary((currentLibrary) => (
+      currentLibrary.sessionKey === nextLibrarySessionKey
+        ? currentLibrary
         : createLibraryState(nextLibrarySessionKey)
     ));
     setSearchCache({ sessionKey: '', query: '', submitted: '', results: [] });
   }, []);
 
+  useEffect(() => {
+    const unsubscribe = subscribeAuthState((event = {}) => {
+      const nextServer = event.server !== undefined ? event.server : getServerUrl();
+      const nextSessionId = event.sessionId !== undefined ? event.sessionId : getAuthSessionId();
+      syncAuthSession(nextServer, nextSessionId, event.sessionChanged !== false);
+    });
+    syncAuthSession(getServerUrl(), getAuthSessionId(), true);
+    return unsubscribe;
+  }, [syncAuthSession]);
+
+  const handleAuthChanged = useCallback(() => {
+    syncAuthSession(getServerUrl(), getAuthSessionId(), true);
+  }, [syncAuthSession]);
+
   const handleSearchCacheChange = useCallback((nextCache) => {
     if (!nextCache) return;
-    const liveSessionKey = `${getServerUrl()}|${authVersion}|${getAuthSessionId()}`;
-    if (nextCache.sessionKey && nextCache.sessionKey !== liveSessionKey) return;
+    if (getServerUrl() !== authState.server || getAuthSessionId() !== authState.sessionId) return;
+    if (nextCache.sessionKey && nextCache.sessionKey !== sessionKey) return;
     setSearchCache({
-      sessionKey: liveSessionKey,
+      sessionKey,
       query: nextCache.query || '',
       submitted: nextCache.submitted || '',
       results: Array.isArray(nextCache.results) ? nextCache.results : [],
     });
-  }, [authVersion]);
+  }, [authState.server, authState.sessionId, sessionKey]);
 
   useEffect(() => {
     setSearchCache((current) => (
@@ -289,7 +318,7 @@ export function App() {
   const activeSearchCache = searchCache.sessionKey === sessionKey
     ? searchCache
     : { sessionKey, query: '', submitted: '', results: [] };
-  const visibleLibrary = library.sessionKey === librarySessionKey && server === liveServer
+  const visibleLibrary = library.sessionKey === librarySessionKey
     ? library
     : EMPTY_LIBRARY;
 

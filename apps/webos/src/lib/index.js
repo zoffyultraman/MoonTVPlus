@@ -7,6 +7,7 @@ export {
   setToken,
   setServerUrl,
   subscribeAuthToken,
+  subscribeAuthState,
   login,
   logout,
   refreshAuthToken,

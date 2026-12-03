@@ -65,6 +65,7 @@ export function useResolvedImage(rawSrc, fallback = posterFallback, options = {}
   const serverRef = useRef(getServerUrl());
   const phaseRef = useRef('idle');
   const proxyFailedRef = useRef(false);
+  const activeHandleRef = useRef(null);
 
   const directPassthrough = isPassthroughImageUrl(src, fallback);
   const directAuthUrl = !directPassthrough && isAuthImageUrl(src) ? src : '';
@@ -138,15 +139,21 @@ export function useResolvedImage(rawSrc, fallback = posterFallback, options = {}
           return;
         }
         acquiredHandle = release ? handle : null;
+        activeHandleRef.current = acquiredHandle;
         if (preferProxy) {
           const decoded = await verifyBlobImageDecode(blobUrl, decodeCancel);
           decodeCancel.cancel = null;
           if (!active) return;
           if (!decoded) {
             if (acquiredHandle) {
+              acquiredHandle.retire?.();
               acquiredHandle.release?.();
+              if (activeHandleRef.current === acquiredHandle) {
+                activeHandleRef.current = null;
+              }
               acquiredHandle = null;
             } else {
+              handle?.retire?.();
               release?.();
             }
             if (!directAuthUrl) {
@@ -213,6 +220,9 @@ export function useResolvedImage(rawSrc, fallback = posterFallback, options = {}
       decodeCancel.cancel?.();
       decodeCancel.cancel = null;
       if (acquiredHandle) {
+        if (activeHandleRef.current === acquiredHandle) {
+          activeHandleRef.current = null;
+        }
         acquiredHandle.release?.();
         acquiredHandle = null;
       }
@@ -269,6 +279,12 @@ export function useResolvedImage(rawSrc, fallback = posterFallback, options = {}
       }
     }
     if (phase !== 'error' && phase !== 'decode-error' && displaySrc !== fallback) {
+      if (activeAuthUrl && activeHandleRef.current && activeHandleRef.current.url === displaySrc) {
+        const failedHandle = activeHandleRef.current;
+        activeHandleRef.current = null;
+        failedHandle.retire?.();
+        failedHandle.release?.();
+      }
       setState({
         forSrc: src,
         forPreferProxy: preferProxy,

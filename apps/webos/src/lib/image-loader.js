@@ -116,6 +116,14 @@ function addRetiredEntry(entry) {
   retiredEntries.set(entry.requestPath, list);
 }
 
+function retireEntry(entry) {
+  if (!entry) return;
+  if (cache.get(entry.requestPath) === entry) {
+    cache.delete(entry.requestPath);
+  }
+  addRetiredEntry(entry);
+}
+
 function releaseEntry(entry) {
   if (!entry) return;
   entry.refCount = Math.max(0, entry.refCount - 1);
@@ -141,12 +149,18 @@ function releaseEntry(entry) {
 
 function createImageHandle(entry) {
   let released = false;
+  let retired = false;
   return {
     url: entry.blobUrl,
     release() {
       if (released) return;
       released = true;
       releaseEntry(entry);
+    },
+    retire() {
+      if (retired) return;
+      retired = true;
+      retireEntry(entry);
     },
   };
 }
@@ -242,7 +256,14 @@ export function peekCachedAuthImage(url, server = safeGetServerUrl()) {
   const requestPath = extractAuthImagePath(url, server);
   if (!requestPath) return '';
   const entry = cache.get(requestPath);
-  if (entry && entry.server === server) {
+  const currentSessionId = safeGetAuthSessionId();
+  if (
+    entry
+    && entry.server === server
+    && entry.sessionId === currentSessionId
+    && !entry.retired
+    && !entry.revoked
+  ) {
     entry.lastUsed = ++lruClock;
     return entry.blobUrl;
   }
@@ -259,8 +280,15 @@ export async function acquireAuthImage(url, options = {}) {
     throw new Error('Unsupported authenticated image URL');
   }
 
+  const startedSessionId = safeGetAuthSessionId();
   const cached = cache.get(requestPath);
-  if (cached && cached.server === server && !cached.retired && !cached.revoked) {
+  if (
+    cached
+    && cached.server === server
+    && cached.sessionId === startedSessionId
+    && !cached.retired
+    && !cached.revoked
+  ) {
     cached.refCount += 1;
     cached.lastUsed = ++lruClock;
     return createImageHandle(cached);
@@ -274,7 +302,6 @@ export async function acquireAuthImage(url, options = {}) {
     failedCache.delete(requestPath);
   }
 
-  const startedSessionId = safeGetAuthSessionId();
   const timeoutMs = Number(options?.timeoutMs) > 0 ? Number(options.timeoutMs) : IMAGE_FETCH_TIMEOUT_MS;
   let record = inFlight.get(requestPath);
   if (
@@ -305,6 +332,7 @@ export async function acquireAuthImage(url, options = {}) {
       // sending any request so queued tasks never hit or poison a new server/account.
       if (
         record.stale
+        || authEpoch !== startedEpoch
         || safeGetServerUrl() !== startedServer
         || safeGetAuthSessionId() !== startedSessionId
       ) {
@@ -346,6 +374,7 @@ export async function acquireAuthImage(url, options = {}) {
         const entry = {
           requestPath,
           server: startedServer,
+          sessionId: startedSessionId,
           epoch: startedEpoch,
           blobUrl,
           refCount: record.waiters,
@@ -377,6 +406,7 @@ export async function acquireAuthImage(url, options = {}) {
         }
         if (
           record.stale
+          || authEpoch !== startedEpoch
           || safeGetServerUrl() !== startedServer
           || safeGetAuthSessionId() !== startedSessionId
         ) {
@@ -456,6 +486,7 @@ export function getImageCacheStats() {
 }
 
 export function resetImageLoaderCache() {
+  authEpoch += 1;
   for (const entry of cache.values()) {
     entry.retired = true;
     if (!entry.revoked) {
@@ -484,7 +515,13 @@ export function resetImageLoaderCache() {
 }
 
 subscribeAuthToken((_nextToken, meta = {}) => {
+  const currentServer = safeGetServerUrl();
+  const serverChanged = currentServer !== lastKnownServer;
+  lastKnownServer = currentServer;
+  if (meta?.sessionChanged === false && !serverChanged) {
+    failedCache.clear();
+    return;
+  }
   authEpoch += 1;
-  lastKnownServer = safeGetServerUrl();
-  retireAllCacheEntries({ abortInFlight: meta?.sessionChanged !== false });
+  retireAllCacheEntries({ abortInFlight: true });
 });
